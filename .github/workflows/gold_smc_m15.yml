@@ -1,0 +1,30 @@
+name: Gold SMC M15 Zone Alert (OB/DZ/SZ)
+
+on:
+  schedule:
+    # รันทุก 15 นาที (นาทีที่ 01, 16, 31, 46) เฉพาะจันทร์-ศุกร์ ช่วงตลาดลอนดอน-นิวยอร์ก (13:01 - 00:46 น. เวลาไทย)
+    - cron: '1,16,31,46 6-17 * * 1-5'
+  workflow_dispatch: # กดสั่งรันทดสอบเองได้ตลอดเวลา
+
+jobs:
+  check-m15-zones:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check M15 OB/DZ/SZ Zones
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+        run: python gold_smc_m15.py
