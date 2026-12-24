@@ -1,18 +1,61 @@
+import json
 import os
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 import requests
 from google import genai
 
-# 1. ดึงรหัสลับจาก GitHub Secrets เดิม (ไม่ต้องตั้งใหม่)
+# 1. ตั้งค่าเบื้องต้น
 SYMBOL = "XAU/USD"
-GEMINI_MODEL = "gemini-3.8-flash"  # ตอบไว เหมาะกับ TF M15 และฟรี
+GEMINI_MODEL = "gemini-3.8-flash"
+COOLDOWN_HOURS = 12  # ไม่แจ้งเตือนโซนเดิมซ้ำภายใน 12 ชั่วโมง
+STATE_FILE = "alerted_zones.json"
+
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 TWELVE_DATA_API_KEY = os.environ["TWELVE_DATA_API_KEY"]
 
 TH_TZ = timezone(timedelta(hours=7))
+
+
+def load_alert_state(now_utc: datetime) -> dict:
+    """โหลดประวัติโซนที่เคยแจ้งเตือน และลบรายการที่เก่าเกิน 24 ชั่วโมงทิ้ง"""
+    if not os.path.exists(STATE_FILE):
+        return {}
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        cutoff = now_utc - timedelta(hours=24)
+        cleaned = {}
+        for k, ts in raw.items():
+            try:
+                if datetime.fromisoformat(ts) >= cutoff:
+                    cleaned[k] = ts
+            except ValueError:
+                continue
+        return cleaned
+    except Exception:
+        return {}
+
+
+def save_alert_state(state: dict):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def make_zone_id(z: dict) -> str:
+    return f"{z['side']}|{z['time']}|{z['low']}-{z['high']}"
+
+
+def is_in_cooldown(zone_id: str, state: dict, now_utc: datetime) -> bool:
+    if zone_id not in state:
+        return False
+    try:
+        last_sent = datetime.fromisoformat(state[zone_id])
+        return (now_utc - last_sent) < timedelta(hours=COOLDOWN_HOURS)
+    except ValueError:
+        return False
 
 
 def fetch_m15_data(symbol: str, outputsize: int = 150):
@@ -35,7 +78,6 @@ def fetch_m15_data(symbol: str, outputsize: int = 150):
     for col in ["open", "high", "low", "close"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    # คำนวณ RSI 14 และ ATR 14
     delta = df["close"].diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
@@ -50,22 +92,21 @@ def fetch_m15_data(symbol: str, outputsize: int = 150):
 
 
 def find_active_zones_and_hits(df: pd.DataFrame):
-    """ตรวจจับโซน OB, DZ, SZ ที่ยังไม่ถูกทำลาย และเช็กว่าราคาปัจจุบันเข้าโซนหรือไม่"""
+    """ตรวจจับโซน OB, DZ, SZ ที่ยังไม่ถูกทำลาย และเช็กว่าราคาเข้าโซนหรือไม่"""
     df_closed = df.iloc[:-1].reset_index(drop=True)
     live_bar = df.iloc[-1]
     last_closed = df_closed.iloc[-1]
 
     n = len(df_closed)
     atr_now = float(last_closed["ATR_14"])
-    buffer = round(atr_now * 0.2, 2)  # เผื่อระยะขอบโซนเล็กน้อย 0.2 ATR
+    buffer = round(atr_now * 0.2, 2)
 
-    # ใช้ช่วงราคาของแท่งปิดล่าสุดและแท่งปัจจุบันในการเช็กการแตะโซน
     check_low = min(float(last_closed["low"]), float(live_bar["low"]))
     check_high = max(float(last_closed["high"]), float(live_bar["high"]))
     price_now = round(float(live_bar["close"]), 2)
 
     zones = []
-    start_idx = max(2, n - 80)  # ย้อนหลัง 80 แท่ง M15 (~20 ชั่วโมง)
+    start_idx = max(2, n - 80)
 
     for i in range(start_idx, n - 3):
         base = df_closed.iloc[i]
@@ -80,29 +121,24 @@ def find_active_zones_and_hits(df: pd.DataFrame):
         z_high = round(float(base["high"]), 2)
         z_time = str(base["datetime"])
 
-        # --- 1) ฝั่ง BUY: Bullish OB และ Demand Zone (DZ) ---
+        # ฝั่ง BUY: Bullish OB และ Demand Zone (DZ)
         is_bull_ob = (base["close"] < base["open"]) and (leg["close"] > leg["open"]) and (leg_body > 1.1 * atr)
         is_dz = (base_body < 0.6 * atr) and (leg["close"] > leg["open"]) and (leg_body > 1.3 * atr)
-
         if is_bull_ob or is_dz:
-            # เช็กว่ายังไม่ถูกแท่งก่อนหน้าปิดทะลุลงไปด้านล่าง (Invalidated)
             broken = any(float(df_closed["close"].iloc[j]) < z_low for j in range(i + 2, n - 1))
             if not broken:
                 z_type = "Bullish OB + DZ" if (is_bull_ob and is_dz) else ("Bullish OB" if is_bull_ob else "Demand Zone (DZ)")
                 zones.append({"side": "BUY", "type": z_type, "low": z_low, "high": z_high, "time": z_time})
 
-        # --- 2) ฝั่ง SELL: Bearish OB และ Supply Zone (SZ) ---
+        # ฝั่ง SELL: Bearish OB และ Supply Zone (SZ)
         is_bear_ob = (base["close"] > base["open"]) and (leg["close"] < leg["open"]) and (leg_body > 1.1 * atr)
         is_sz = (base_body < 0.6 * atr) and (leg["close"] < leg["open"]) and (leg_body > 1.3 * atr)
-
         if is_bear_ob or is_sz:
-            # เช็กว่ายังไม่ถูกแท่งก่อนหน้าปิดทะลุขึ้นไปด้านบน (Invalidated)
             broken = any(float(df_closed["close"].iloc[j]) > z_high for j in range(i + 2, n - 1))
             if not broken:
                 z_type = "Bearish OB + SZ" if (is_bear_ob and is_sz) else ("Bearish OB" if is_bear_ob else "Supply Zone (SZ)")
                 zones.append({"side": "SELL", "type": z_type, "low": z_low, "high": z_high, "time": z_time})
 
-    # คัดเฉพาะโซนที่ราคาเพิ่งวิ่งเข้ามาแตะ/อยู่ในโซน
     hits = []
     for z in zones:
         if z["side"] == "BUY":
@@ -116,7 +152,6 @@ def find_active_zones_and_hits(df: pd.DataFrame):
 
 
 def get_m15_smc_context(df_closed: pd.DataFrame):
-    """สรุป Swing High/Low (Liquidity) และ FVG บน M15"""
     n = len(df_closed)
     sh, sl = [], []
     for i in range(2, n - 2):
@@ -149,18 +184,29 @@ def send_telegram(message: str):
 # ==========================================
 # เริ่มทำงาน
 # ==========================================
+now_utc = datetime.now(timezone.utc)
+now_th = now_utc.astimezone(TH_TZ).strftime("%d/%m/%Y %H:%M น.")
+state = load_alert_state(now_utc)
+
 df = fetch_m15_data(SYMBOL, outputsize=150)
 df_closed, price_now, atr_now, hits = find_active_zones_and_hits(df)
-now_th = datetime.now(TH_TZ).strftime("%d/%m/%Y %H:%M น.")
 
-# หากราคายังไม่เข้าโซน OB/DZ/SZ ให้จบการทำงานทันที (ประหยัดโควตาและไม่สแปม)
+# คัดกรองเฉพาะโซนใหม่ที่ยังไม่เคยแจ้งเตือนภายใน COOLDOWN_HOURS ชั่วโมง
+new_hits = [z for z in hits if not is_in_cooldown(make_zone_id(z), state, now_utc)]
+
 if not hits:
-    print(f"[{now_th}] ราคา {SYMBOL} ({price_now}) ยังไม่เข้าโซน OB/DZ/SZ บน M15 — ข้ามการแจ้งเตือน")
+    save_alert_state(state)
+    print(f"[{now_th}] ราคา {SYMBOL} ({price_now}) ยังไม่เข้าโซน OB/DZ/SZ — ข้ามการแจ้งเตือน")
     raise SystemExit(0)
 
-# หากราคาเข้าโซน -> ส่งข้อมูลให้ AI วิเคราะห์แบบ SMC M15
+if not new_hits:
+    save_alert_state(state)
+    print(f"[{now_th}] ราคา {SYMBOL} ({price_now}) อยู่ในโซนเดิมที่แจ้งเตือนไปแล้ว — ข้ามการแจ้งเตือนซ้ำ")
+    raise SystemExit(0)
+
+# หากมีโซนใหม่ที่เพิ่งแตะ -> ให้ AI วิเคราะห์และส่งเข้า Telegram
 hit_summary = "\n".join(
-    [f"- [{h['side']}] {h['type']} ช่วงราคา {h['low']} - {h['high']} (เกิดเมื่อ {h['time']})" for h in hits[-4:]]
+    [f"- [{h['side']}] {h['type']} ช่วงราคา {h['low']} - {h['high']} (เกิดเมื่อ {h['time']})" for h in new_hits[-4:]]
 )
 smc_ctx = get_m15_smc_context(df_closed)
 table_m15 = df_closed[["datetime", "open", "high", "low", "close", "RSI_14"]].tail(18).round(2).to_string(index=False)
@@ -170,7 +216,7 @@ prompt = f"""
 คุณคือเทรดเดอร์ทองคำ ({SYMBOL}) สาย Smart Money Concept (SMC) สำหรับกรอบเวลา M15
 เวลาปัจจุบัน (ไทย): {now_th} | ราคาล่าสุด: {price_now} | ATR(M15): {atr_now}
 
-🚨 โซนที่ราคาเพิ่งวิ่งเข้ามาแตะ:
+🚨 โซนใหม่ที่ราคาเพิ่งวิ่งเข้ามาแตะ:
 {hit_summary}
 
 โครงสร้าง M15 เพิ่มเติม:
@@ -191,13 +237,18 @@ response = client.models.generate_content(
 )
 
 header = (
-    f"🚨 แจ้งเตือน SMC M15 ({SYMBOL}) ราคาเข้าโซน!\n"
+    f"🚨 แจ้งเตือน SMC M15 ({SYMBOL}) ราคาเข้าโซนใหม่!\n"
     f"🕒 เวลา: {now_th} | ราคา: {price_now}\n"
     f"🎯 โซนที่แตะ:\n{hit_summary}\n"
     + "-" * 32
     + "\n"
 )
 full_msg = header + response.text
-print(full_msg)
 send_telegram(full_msg)
-print("✅ ส่งแจ้งเตือน SMC M15 เข้า Telegram เรียบร้อย!")
+
+# บันทึกประวัติโซนหลังจากส่ง Telegram สำเร็จแล้วเท่านั้น
+for z in new_hits:
+    state[make_zone_id(z)] = now_utc.isoformat()
+save_alert_state(state)
+
+print(f"[{now_th}] ✅ ส่งแจ้งเตือนโซนใหม่ ({len(new_hits)} โซน) เข้า Telegram และบันทึกประวัติเรียบร้อย!")
