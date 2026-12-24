@@ -1,0 +1,30 @@
+name: Gold AI Analyzer (DAY + H4)
+
+on:
+  schedule:
+    # รันทุก 4 ชั่วโมง (จันทร์-ศุกร์) เวลาไทย 01:05, 05:05, 09:05, 13:05, 17:05, 21:05 น.
+    - cron: '5 2,6,10,14,18,22 * * 1-5'
+  workflow_dispatch: # ปุ่มสำหรับกดสั่งรันทดสอบเองได้ตลอดเวลา
+
+jobs:
+  analyze-gold:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Gold AI Analyzer
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+        run: python gold_ai_cloud.py
